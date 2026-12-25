@@ -6,10 +6,31 @@ import spotipy
 import config
 
 
+def artist_catalog(sp: spotipy.Spotify, seed_track_uri: str,
+                   offset_start: int = 0) -> list[str]:
+    """Weitere Tracks des Seed-Kuenstlers (Suche, seitenweise, ab Offset)."""
+    try:
+        t = sp.track(seed_track_uri)
+        artist_name = t["artists"][0]["name"]
+    except (spotipy.SpotifyException, KeyError, IndexError):
+        return []
+    uris = []
+    for offset in range(offset_start, offset_start + 200, 10):
+        try:
+            res = sp.search(q=f"artist:{artist_name}", type="track",
+                            limit=10, offset=offset)
+        except spotipy.SpotifyException:
+            break
+        uris.extend(i["uri"] for i in res["tracks"]["items"])
+        if res["tracks"].get("next") is None:
+            break
+    return uris
+
+
 def split_override(track_name: str) -> tuple[str, str | None]:
     """Trennt einen Marker '//n' vom Tracknamen.
 
-    Rückgabe: (sauberer Name, Marker oder None).
+    Rueckgabe: (sauberer Name, Marker oder None).
     """
     match = re.search(config.OVERRIDE_MARKER_PATTERN, track_name)
     if match:
@@ -20,28 +41,78 @@ def split_override(track_name: str) -> tuple[str, str | None]:
 
 
 def override_uri(marker: str) -> str | None:
-    """Hartkodierter Spotify-Link für einen Marker, falls vorhanden."""
+    """Hartkodierter Spotify-Link fuer einen Marker, falls vorhanden."""
     return config.OVERRIDES.get(marker)
 
 
 def search_track(sp: spotipy.Spotify, artist: str, title: str) -> str | None:
-    """Track bei Spotify suchen, Track-URI zurückgeben."""
-    query = f"artist:{artist} track:{title}"
+    """Track bei Spotify suchen, Track-URI zurueckgeben.
+
+    Nimmt bis zu 10 Kandidaten und waehlt den besten verfuegbaren
+    Treffer ( spielbar im eigenen Markt), statt blind den ersten.
+    """
+    # Ohne bekannten Kuenstler nur nach dem Titel suchen
+    # (artist:'?' oder '' findet garantiert nichts).
+    if not artist or artist in ("?", "unknown", "Unknown Artist"):
+        query = f"track:{title}"
+    else:
+        query = f"artist:{artist} track:{title}"
     try:
-        res = sp.search(q=query, type="track", limit=1)
+        res = sp.search(q=query, type="track", limit=10)
         items = res["tracks"]["items"]
-        return items[0]["uri"] if items else None
     except (spotipy.SpotifyException, KeyError, IndexError):
         return None
+    if not items:
+        return None
+    # Bevorzugt: erster in DE verfuegbarer Treffer.
+    for item in items:
+        markets = item.get("available_markets") or []
+        if "DE" in markets:
+            return item["uri"]
+    # Notfalls der erste Treffer overall.
+    return items[0]["uri"]
 
 
 def radio_queue(sp: spotipy.Spotify, seed_track_uri: str) -> list[str]:
-    """Recommendations anhand eines Seed-Tracks als Radio-Queue."""
+    """Radio-Queue anhand eines Seed-Tracks.
+
+    1. Recommendations (versagt bei Apps im Dev-Mode mit 404).
+    2. Fallback: Katalog des Seed-Kuenstlers, nach Popularitaet
+       sortiert (Suche ist auch im Dev-Mode erlaubt).
+    """
+    import logging
+    log = logging.getLogger("cd-radio-win")
     track_id = seed_track_uri.split(":")[-1]
+    tracks = []
     try:
         recs = sp.recommendations(
-            seed_tracks=[track_id], limit=config.RADIO_QUEUE_SIZE
+            seed_tracks=[track_id],
+            limit=config.RADIO_QUEUE_SIZE,
+            market="from_token",
         )
-        return [t["uri"] for t in recs["tracks"] if t["uri"] != seed_track_uri]
+        tracks = recs["tracks"]
     except spotipy.SpotifyException:
+        tracks = []
+    if tracks:
+        return [t["uri"] for t in tracks if t["uri"] != seed_track_uri]
+
+    # Fallback: Kuenstler-Katalog per Suche.
+    try:
+        t = sp.track(track_id)
+        artist_name = t["artists"][0]["name"]
+        items = []
+        # Dev-Mode-Apps: Such-Limit ist auf 10 begrenzt -> seitenweise lesen.
+        for offset in range(0, 60, 10):
+            res = sp.search(q=f"artist:{artist_name}", type="track",
+                            limit=10, offset=offset)
+            items.extend(res["tracks"]["items"])
+            if res["tracks"].get("next") is None:
+                break
+        items.sort(key=lambda i: i.get("popularity", 0), reverse=True)
+        queue = [i["uri"] for i in items if i["uri"] != seed_track_uri]
+        log.info("Radio-Queue aus dem Katalog von '%s' (%d Tracks).",
+                 artist_name, len(queue))
+        return queue[:config.RADIO_QUEUE_SIZE]
+    except (spotipy.SpotifyException, KeyError, IndexError) as e:
+        log.warning("Katalog-Fallback fehlgeschlagen: %s", e)
         return []

@@ -1,4 +1,7 @@
 spotipy==2.26.0
-discid==1.1.1
 musicbrainzngs==0.7.1
 shazamio
+pywin32==306
+sounddevice==0.4.6
+soundfile==0.12.1
+numpy==1.26.4

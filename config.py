@@ -1,23 +1,16 @@
-"""Zentrale Einstellungen für das CD-Radio-Projekt."""
+"""Zentrale Einstellungen, Windows-Version."""
 import os
 
-# CD-Laufwerk (Blockgerät). Auf dem Pi meist /dev/sr0 oder /dev/cdrom.
-CD_DEVICE = "/dev/cdrom"
-# Disc-ID-Laufwerksnummer für discid (0 = Default-Laufwerk).
-DISCID_DRIVE = None
+# CD-Laufwerksbuchstabe (mit Doppelpunkt).
+CD_DRIVE = "G:"
 
-# Arbeitsverzeichnis für gerippte Tracks.
-WORKDIR = "/tmp/cd-radio"
-
-# ALSA-Ausgabegerät für lokale CD-Wiedergabe.
-ALSA_DEVICE = "plughw:1,0"
-
-# Name des librespot-Geräts, wie es in Spotify Connect erscheint.
-LIBRESPOT_DEVICE_NAME = "CD-Radio Pi"
+# Name des Geraets, wie es in Spotify Connect erscheint.
+# Die Web-API meldet den Namen ggf. anders als die App (hier: PC-Name).
+LIBRESPOT_DEVICE_NAME = "DESKTOP-22SNQO7"
 
 # Spotify-Credentials (aus der Developer Console).
-SPOTIPY_CLIENT_ID = os.environ["SPOTIPY_CLIENT_ID"]
-SPOTIPY_CLIENT_SECRET = os.environ["SPOTIPY_CLIENT_SECRET"]
+SPOTIPY_CLIENT_ID = os.environ.get("SPOTIPY_CLIENT_ID", "2c700add20414202b2b287557ee5233d")
+SPOTIPY_CLIENT_SECRET = os.environ.get("SPOTIPY_CLIENT_SECRET", "48cc4053afd54dc5a0003091dcda3d31")
 SPOTIFY_REDIRECT_URI = "http://127.0.0.1:8888/callback"
 SPOTIFY_SCOPES = (
     "user-modify-playback-state "
@@ -40,3 +33,16 @@ DEFAULT_SEED = "Pink Floyd Wish You Were Here"
 
 # Anzahl der Radio-Tracks, die vorab in die Queue gelegt werden.
 RADIO_QUEUE_SIZE = 50
+
+# Shazam-Sample: Laenge und Wartezeit nach Trackbeginn.
+SHAZAM_SECONDS = 15
+SHAZAM_WARMUP = 5
+
+# Shazam-Fallback: Nur im Notfall (kein Name funktioniert) UND nur wenn
+# hier True steht. Aus: kein Loopback-Recording waehrend der CD.
+# Achtung: Loopback-Geraet muss erst repariert/getestet werden
+# ("Kein oeffnbares Loopback-Geraet gefunden" im Log).
+SHAZAM_ENABLED = False
+
+# Sample-Rate der WASAPI-Loopback-Aufnahme.
+LOOPBACK_RATE = 48000
