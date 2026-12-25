@@ -1,134 +1,228 @@
-"""Einstieg: CD einlegen -> lokal abspielen -> Spotify-Radio weiterlaufen."""
+"""Linux-Version: CD einlegen -> Rippen/aplay -> Spotify-Radio weiterlaufen."""
 import logging
+import select
+import sys
+import termios
 import threading
+import time
+import tty
 
-import config
 import cddisc
+import config
 import player
 import radio
 import shazam_fallback
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+logging.basicConfig(level=logging.INFO,
+                    format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("cd-radio")
 
 
-def wait_for_disc(stop_event):
-    log.info("Warte auf Disc in %s ...", config.CD_DEVICE)
-    while not stop_event.is_set():
-        if cddisc.has_disc():
-            return True
-        stop_event.wait(2)
-    return False
+def start_skip_listener(skip_event) -> None:
+    """Tasten-Listener: Taste S oder Enter setzt skip_event (Sofortwechsel)."""
+    def listener():
+        try:
+            fd = sys.stdin.fileno()
+            old = termios.tcgetattr(fd)
+            tty.setcbreak(fd)
+        except Exception:
+            return  # kein Terminal (z. B. systemd-Service): kein Skip.
+        try:
+            while not skip_event.is_set():
+                if select.select([sys.stdin], [], [], 0.1)[0]:
+                    ch = sys.stdin.read(1)
+                    if ch.lower() == "s" or ch in ("\r", "\n"):
+                        skip_event.set()
+                        return
+        finally:
+            try:
+                termios.tcsetattr(fd, termios.TCSADRAIN, old)
+            except Exception:
+                pass
+
+    threading.Thread(target=listener, daemon=True).start()
 
 
-def play_cd(info, stop_event) -> tuple[str, str] | None:
-    """Alle Tracks rippen und abspielen. Rückgabe: (Künstler, Titel) des Seeds."""
-    seed = None
-    wav_files = {}
+def start_spotify(seed) -> tuple:
+    """Seed bei Spotify suchen, Radio starten.
 
-    for n in range(1, len(info.tracks) + 1):
-        if stop_event.is_set():
-            return seed
-        path = cddisc.rip_track(n, stop_event)
-        if path is None:
-            log.warning("Track %d konnte nicht gerippt werden, überspringe.", n)
-            continue
-        wav_files[n] = path
-        player.play_local(path, stop_event)
-
-    if not wav_files:
-        return seed
-
-    if info.tracks and info.artist:
-        seed = (info.artist, info.tracks[-1])
-    else:
-        # MusicBrainz hatte keinen Namen: letzten Track per Shazam erkennen.
-        last_wav = wav_files[max(wav_files)]
-        log.info("Kein Disc-Name, versuche Shazam auf letztem Track ...")
-        seed = shazam_fallback.recognize(last_wav)
-
-    return seed
+    Rueckgabe: (gestartet, Kontext). Kontext enthaelt sp,
+    device_id und den Auffuell-Pool fuer die laufende Queue.
+    """
+    s_artist, s_title = seed
+    clean_title, marker = radio.split_override(s_title)
+    sp = player.make_spotify_client()
+    device_id = player.find_librespot_device(sp)
+    if device_id is None:
+        log.error("Geraet '%s' nicht gefunden. librespot starten!",
+                  config.LIBRESPOT_DEVICE_NAME)
+        return False, None
+    if marker:
+        uri = radio.override_uri(marker)
+        if uri:
+            log.info("Override %s -> %s", marker, uri)
+            player.play_spotify(sp, device_id, uri)
+            return True, {"sp": sp, "device_id": device_id, "pool": []}
+        log.warning("Marker %s hat keinen Override-Eintrag.", marker)
+    track_uri = radio.search_track(sp, s_artist, clean_title)
+    if track_uri is None:
+        return False, None
+    queue = radio.radio_queue(sp, track_uri)
+    log.info("Radio: %d aehnliche Tracks in der Queue.", len(queue))
+    # Aehnliche Songs statt des erkannten Songs selbst spielen.
+    if not player.play_radio(sp, device_id, track_uri, queue):
+        log.warning("Spotify-Start fehlgeschlagen (Seed nicht verfuegbar?).")
+        return False, None
+    # Pool zum Nachfuellen, wenn die Queue leerzulaufen droht.
+    # Bereits eingeplante und gespielte Tracks merken,
+    # damit sich beim Nachfuellen nichts wiederholt.
+    seen = set(queue) | {track_uri}
+    pool = [u for u in radio.artist_catalog(sp, track_uri, offset_start=60)
+            if u not in seen]
+    return True, {"sp": sp, "device_id": device_id, "pool": pool,
+                  "seen": seen}
 
 
 def main():
     stop_event = threading.Event()
+    skip_event = threading.Event()
+
     try:
         while not stop_event.is_set():
-            if not wait_for_disc(stop_event):
+            log.info("Warte auf Audio-CD in Laufwerk %s ...", config.CD_DEVICE)
+            track_count = cddisc.wait_for_disc(stop_event)
+            if track_count == 0 or stop_event.is_set():
                 break
+            log.info("Audio-CD mit %d Tracks erkannt.", track_count)
 
+            # Namen bevorzugt aus MusicBrainz.
             info = cddisc.read_disc()
-            if info is None:
-                log.info("Disc nicht in MusicBrainz bekannt.")
-                info = cddisc.DiscInfo(album="?", artist="", tracks=[])
+            if info:
+                artist = info.artist
+                track_names = info.tracks
+                log.info("MusicBrainz: %s - %s", artist, info.album)
             else:
-                log.info("Disc: %s - %s (%d Tracks)", info.artist, info.album, len(info.tracks))
+                artist = ""
+                track_names = []
+                log.info("MusicBrainz ohne Treffer.")
 
-            if info.tracks:
-                seed = play_cd(info, stop_event)
-            else:
-                # Unbekannte Disc: nur Track 1 rippen, Shazam, dann Rest.
-                path = cddisc.rip_track(1, stop_event)
+            # Track-Namen auf bekannte Track-Anzahl auffuellen
+            # (MusicBrainz kennt evtl. weniger Tracks als die TOC).
+            if len(track_names) < track_count:
+                track_names = track_names + [""] * (track_count - len(track_names))
+
+            # Shazam-Backup im Hintergrund, sobald ein Track gerippt ist.
+            # Nur wenn es etwas beitragen kann: kein Kuenstler oder
+            # keine Tracknamen. Erkennt nacheinander mehrere Tracks.
+            shazam_holder = {"result": None}
+            shazam_active = False
+            shazam_needed = (config.SHAZAM_ENABLED
+                             and (not artist
+                                  or any(not n for n in track_names)))
+
+            log.info("Spiele CD ab ... (Taste S = sofort zu Spotify wechseln)")
+            skip_event.clear()
+            player.LAST_TRACK = None
+            start_skip_listener(skip_event)
+
+            last_wav = None
+            for n in range(1, track_count + 1):
+                if stop_event.is_set():
+                    break
+                path = cddisc.rip_track(n, stop_event)
                 if path is None:
-                    log.warning("Rippen fehlgeschlagen, Disc wird ausgeworfen.")
-                    cddisc.eject()
+                    log.warning("Track %d nicht rippbar, ueberspringe.", n)
                     continue
-                found = shazam_fallback.recognize(path)
-                if found is None:
-                    log.warning("Shazam ohne Treffer, nutze Default-Seed.")
-                    found = tuple(config.DEFAULT_SEED.rsplit(" ", 1))
-                player.play_local(path, stop_event)
-                seed = found
+                last_wav = path
 
-            if stop_event.is_set() or seed is None:
-                if seed is None:
-                    log.warning("Kein Seed ermittelbar, Disc wird ausgeworfen.")
-                    cddisc.eject()
+                # Shazam im Hintergrund auf den frisch gerippten Track.
+                if (shazam_needed and not shazam_active
+                        and shazam_holder["result"] is None):
+                    shazam_fallback.start_recognition_thread(path)
+                    shazam_active = True
+
+                player.LAST_TRACK = n
+                if not player.play_local(path, stop_event, skip_event):
+                    break
+                if skip_event.is_set():
+                    log.info("Skip bei Track %d.", n)
+                    break
+
+            if stop_event.is_set():
                 break
-
-            artist, title = seed
-            clean_title, marker = radio.split_override(title)
-
-            sp = player.make_spotify_client()
-            device_id = player.find_librespot_device(sp)
-            if device_id is None:
-                log.error("librespot-Gerät '%s' nicht gefunden.", config.LIBRESPOT_DEVICE_NAME)
+            if last_wav is None:
+                log.warning("Kein Track abspielbar. Disc wird ausgeworfen.")
                 cddisc.eject()
                 continue
 
-            if marker:
-                uri = radio.override_uri(marker)
-                if uri is None:
-                    log.warning("Marker %s hat keinen Override-Eintrag.", marker)
-                else:
-                    log.info("Override %s -> %s", marker, uri)
-                    player.play_spotify(sp, device_id, uri)
-                    continue
+            # Seed bestimmen: letzter Track (bei Skip: der laufende).
+            if skip_event.is_set() and player.LAST_TRACK:
+                idx = player.LAST_TRACK - 1
+            else:
+                idx = len(track_names) - 1
+            seed = None
+            if 0 <= idx < len(track_names) and track_names[idx]:
+                log.info("Seed-Track: %s", track_names[idx])
+                seed = (artist or "?", track_names[idx])
 
-            track_uri = radio.search_track(sp, artist, clean_title)
-            if track_uri is None:
-                log.warning("Seed '%s - %s' nicht bei Spotify gefunden, Default-Seed.", artist, clean_title)
+            started, ctx = (False, None)
+            if seed:
+                started, ctx = start_spotify(seed)
+
+            # Name hat nicht funktioniert -> Shazam. Die Ripps liegen
+            # vor, die Erkennung kann also sofort ein Ergebnis haben.
+            if not started and shazam_holder["result"]:
+                log.info("Shazam: %s - %s",
+                         shazam_holder["result"][0],
+                         shazam_holder["result"][1])
+                started, ctx = start_spotify(shazam_holder["result"])
+            if not started and last_wav and not shazam_holder["result"]:
+                log.info("Name-Seed ohne Erfolg, Shazam auf letztem Track ...")
+                found = shazam_fallback.recognize(last_wav)
+                if found:
+                    log.info("Shazam: %s - %s", found[0], found[1])
+                    started, ctx = start_spotify(found)
+
+            # Letzte Instanz: Default-Seed.
+            if not started:
+                log.warning("Nutze Default-Seed.")
                 d_artist, d_title = config.DEFAULT_SEED.rsplit(" ", 1)
-                track_uri = radio.search_track(sp, d_artist, d_title)
+                started, ctx = start_spotify((d_artist, d_title))
 
-            if track_uri is None:
-                log.error("Auch Default-Seed nicht auffindbar. Abbruch dieser Disc.")
+            if not started:
+                log.error("Spotify-Start nicht moeglich. Disc wird ausgeworfen.")
                 cddisc.eject()
                 continue
 
-            queue = radio.radio_queue(sp, track_uri)
-            log.info("Radio: %d ähnliche Tracks in der Queue.", len(queue))
-            player.play_spotify(sp, device_id, track_uri, queue)
-
-            # Radio läuft. Warten bis Stop oder neue Disc.
+            # Radio laeuft. Warten bis Stop. Die Queue wird dabei
+            # automatisch aufgefuellt, bevor sie leerlaeuft.
             while not stop_event.is_set():
-                stop_event.wait(5)
-            player.pause(sp)
+                stop_event.wait(20)
+                try:
+                    remaining = len(ctx["sp"].queue()["queue"])
+                except Exception:
+                    remaining = None
+                if remaining is not None and remaining < 5:
+                    refill = []
+                    while ctx.get("pool") and len(refill) < 5:
+                        uri = ctx["pool"].pop(0)
+                        if uri in ctx["seen"]:
+                            continue  # schon eingeplant oder gespielt
+                        ctx["seen"].add(uri)
+                        refill.append(uri)
+                    for uri in refill:
+                        try:
+                            ctx["sp"].add_to_queue(uri,
+                                                   device_id=ctx["device_id"])
+                        except Exception:
+                            pass
+                    if refill:
+                        log.info("Queue aufgefuellt (+%d).", len(refill))
+            player.pause(ctx["sp"])
             break
 
     except KeyboardInterrupt:
         stop_event.set()
-        player.pause(player.make_spotify_client())
         log.info("Beendet.")
 
 
