@@ -1,4 +1,9 @@
-"""Linux-Version: CD einlegen -> Rippen/aplay -> Spotify-Radio weiterlaufen."""
+"""Linux-Version: CD einlegen -> Rippen/aplay -> Spotify-Radio weiterlaufen.
+
+Gespielte Tracks landen in seed_history.json (max. 5 Eintraege):
+Ist die Liste voll, ersetzt jeder neue Track einen zufaelligen
+Eintrag. Das Radio startet aus allen gespeicherten Seeds zusammen.
+"""
 import logging
 import select
 import sys
@@ -11,6 +16,7 @@ import cddisc
 import config
 import player
 import radio
+import seed_history
 import shazam_fallback
 
 logging.basicConfig(level=logging.INFO,
@@ -43,9 +49,11 @@ def start_skip_listener(skip_event) -> None:
     threading.Thread(target=listener, daemon=True).start()
 
 
-def start_spotify(seed) -> tuple:
+def start_spotify(seed, history) -> tuple:
     """Seed bei Spotify suchen, Radio starten.
 
+    Die Radio-Queue wird aus allen Eintraegen der Seed-Historie
+    (max. 5) gebaut, nicht nur aus dem aktuellen Seed-Track.
     Rueckgabe: (gestartet, Kontext). Kontext enthaelt sp,
     device_id und den Auffuell-Pool fuer die laufende Queue.
     """
@@ -67,12 +75,21 @@ def start_spotify(seed) -> tuple:
     track_uri = radio.search_track(sp, s_artist, clean_title)
     if track_uri is None:
         return False, None
-    queue = radio.radio_queue(sp, track_uri)
-    log.info("Radio: %d aehnliche Tracks in der Queue.", len(queue))
+    # Seeds: aktueller Track + Seed-Historie (zusammen max. 5).
+    seed_uris = [track_uri]
+    for u in seed_history.to_seed_uris(sp, history, radio.search_track):
+        if u not in seed_uris:
+            seed_uris.append(u)
+        if len(seed_uris) >= 5:
+            break
+    queue = radio.radio_queue(sp, seed_uris)
+    log.info("Radio: %d Seeds, %d aehnliche Tracks in der Queue.",
+             len(seed_uris), len(queue))
     # Aehnliche Songs statt des erkannten Songs selbst spielen.
     if not player.play_radio(sp, device_id, track_uri, queue):
         log.warning("Spotify-Start fehlgeschlagen (Seed nicht verfuegbar?).")
         return False, None
+    seed_history.add(history, s_artist, clean_title or s_title)
     # Pool zum Nachfuellen, wenn die Queue leerzulaufen droht.
     # Bereits eingeplante und gespielte Tracks merken,
     # damit sich beim Nachfuellen nichts wiederholt.
@@ -86,6 +103,8 @@ def start_spotify(seed) -> tuple:
 def main():
     stop_event = threading.Event()
     skip_event = threading.Event()
+    history = seed_history.load()
+    log.info("Seed-Historie beim Start: %d Eintraege.", len(history))
 
     try:
         while not stop_event.is_set():
@@ -144,6 +163,12 @@ def main():
                 player.LAST_TRACK = n
                 if not player.play_local(path, stop_event, skip_event):
                     break
+                # Gespielter Track in die Seed-Historie einpflegen
+                # (bis 5 anhaengen, danach zufaellig ersetzen).
+                if 0 <= n - 1 < len(track_names) and track_names[n - 1]:
+                    seed_history.add(history, artist or "?",
+                                     track_names[n - 1])
+                    log.info("Seed-Historie: %d Eintraege.", len(history))
                 if skip_event.is_set():
                     log.info("Skip bei Track %d.", n)
                     break
@@ -167,7 +192,7 @@ def main():
 
             started, ctx = (False, None)
             if seed:
-                started, ctx = start_spotify(seed)
+                started, ctx = start_spotify(seed, history)
 
             # Name hat nicht funktioniert -> Shazam. Die Ripps liegen
             # vor, die Erkennung kann also sofort ein Ergebnis haben.
@@ -175,19 +200,22 @@ def main():
                 log.info("Shazam: %s - %s",
                          shazam_holder["result"][0],
                          shazam_holder["result"][1])
-                started, ctx = start_spotify(shazam_holder["result"])
+                seed_history.add(history, shazam_holder["result"][0],
+                                 shazam_holder["result"][1])
+                started, ctx = start_spotify(shazam_holder["result"], history)
             if not started and last_wav and not shazam_holder["result"]:
                 log.info("Name-Seed ohne Erfolg, Shazam auf letztem Track ...")
                 found = shazam_fallback.recognize(last_wav)
                 if found:
                     log.info("Shazam: %s - %s", found[0], found[1])
-                    started, ctx = start_spotify(found)
+                    seed_history.add(history, found[0], found[1])
+                    started, ctx = start_spotify(found, history)
 
             # Letzte Instanz: Default-Seed.
             if not started:
                 log.warning("Nutze Default-Seed.")
                 d_artist, d_title = config.DEFAULT_SEED.rsplit(" ", 1)
-                started, ctx = start_spotify((d_artist, d_title))
+                started, ctx = start_spotify((d_artist, d_title), history)
 
             if not started:
                 log.error("Spotify-Start nicht moeglich. Disc wird ausgeworfen.")

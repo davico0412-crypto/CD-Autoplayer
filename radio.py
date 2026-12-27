@@ -73,20 +73,27 @@ def search_track(sp: spotipy.Spotify, artist: str, title: str) -> str | None:
     return items[0]["uri"]
 
 
-def radio_queue(sp: spotipy.Spotify, seed_track_uri: str) -> list[str]:
-    """Radio-Queue anhand eines Seed-Tracks.
+def radio_queue(sp: spotipy.Spotify, seed_track_uris) -> list[str]:
+    """Radio-Queue anhand von bis zu 5 Seed-Tracks.
 
-    1. Recommendations (versagt bei Apps im Dev-Mode mit 404).
-    2. Fallback: Katalog des Seed-Kuenstlers, nach Popularitaet
+    Akzeptiert einen einzelnen Seed (str/URI) oder eine Liste.
+    1. Recommendations aus allen Seeds zusammen
+       (versagt bei Apps im Dev-Mode mit 404).
+    2. Fallback: Katalog des ersten Seed-Kuenstlers, nach Popularitaet
        sortiert (Suche ist auch im Dev-Mode erlaubt).
     """
     import logging
     log = logging.getLogger("cd-radio")
-    track_id = seed_track_uri.split(":")[-1]
+    if isinstance(seed_track_uris, str):
+        seed_track_uris = [seed_track_uris]
+    seed_uris = list(dict.fromkeys(seed_track_uris))[:5]
+    if not seed_uris:
+        return []
+    seed_ids = [u.split(":")[-1] for u in seed_uris]
     tracks = []
     try:
         recs = sp.recommendations(
-            seed_tracks=[track_id],
+            seed_tracks=seed_ids,
             limit=config.RADIO_QUEUE_SIZE,
             market="from_token",
         )
@@ -94,9 +101,10 @@ def radio_queue(sp: spotipy.Spotify, seed_track_uri: str) -> list[str]:
     except spotipy.SpotifyException:
         tracks = []
     if tracks:
-        return [t["uri"] for t in tracks if t["uri"] != seed_track_uri]
+        return [t["uri"] for t in tracks if t["uri"] not in seed_uris]
 
-    # Fallback: Kuenstler-Katalog per Suche.
+    # Fallback: Kuenstler-Katalog des ersten Seeds per Suche.
+    track_id = seed_ids[0]
     try:
         t = sp.track(track_id)
         artist_name = t["artists"][0]["name"]
@@ -109,7 +117,7 @@ def radio_queue(sp: spotipy.Spotify, seed_track_uri: str) -> list[str]:
             if res["tracks"].get("next") is None:
                 break
         items.sort(key=lambda i: i.get("popularity", 0), reverse=True)
-        queue = [i["uri"] for i in items if i["uri"] != seed_track_uri]
+        queue = [i["uri"] for i in items if i["uri"] not in seed_uris]
         log.info("Radio-Queue aus dem Katalog von '%s' (%d Tracks).",
                  artist_name, len(queue))
         return queue[:config.RADIO_QUEUE_SIZE]
