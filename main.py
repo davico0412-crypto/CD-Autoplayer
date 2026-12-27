@@ -1,4 +1,9 @@
-"""Windows-Version: CD einlegen -> WMP-Wiedergabe -> Spotify-Radio weiterlaufen."""
+"""Windows-Version: CD einlegen -> WMP-Wiedergabe -> Spotify-Radio weiterlaufen.
+
+Gespielte Tracks landen in seed_history.json (max. 5 Eintraege):
+Ist die Liste voll, ersetzt jeder neue Track einen zufaelligen
+Eintrag. Das Radio startet aus allen gespeicherten Seeds zusammen.
+"""
 import logging
 import threading
 import time
@@ -9,6 +14,7 @@ import cddisc
 import config
 import player
 import radio
+import seed_history
 import shazam_fallback
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -36,6 +42,8 @@ def start_skip_listener(skip_event) -> None:
 def main():
     stop_event = threading.Event()
     skip_event = threading.Event()
+    history = seed_history.load()
+    log.info("Seed-Historie beim Start: %d Eintraege.", len(history))
     wmp = win32.Dispatch("WMPlayer.OCX.7")
 
     try:
@@ -121,6 +129,15 @@ def main():
                 player.stop(wmp)
                 break
 
+            # Gespielte Tracks in die Seed-Historie einpflegen
+            # (bis 5 anhaengen, danach zufaellig ersetzen).
+            # WMP meldet keine Trackgrenzen, daher werden alle
+            # Tracknamen der Disc eingepflegt (Naeherung).
+            for name in track_names:
+                if name:
+                    seed_history.add(history, artist or "?", name)
+            log.info("Seed-Historie: %d Eintraege.", len(history))
+
             # Skip: CD laeuft weiter, bis Spotify wirklich startet.
             # Shazam erst, wenn der Name (Titel bzw. Kuenstler+Titel)
             # bei Spotify nicht funktioniert.
@@ -130,6 +147,9 @@ def main():
             def start_spotify(seed):
                 """Seed bei Spotify suchen, Wiedergabe starten.
 
+                Die Radio-Queue wird aus allen Eintraegen der
+                Seed-Historie (max. 5) gebaut, nicht nur aus dem
+                aktuellen Seed-Track.
                 Rueckgabe: (gestartet, Kontext). Kontext enthaelt sp,
                 device_id und den Auffuell-Pool fuer die laufende Queue.
                 """
@@ -154,12 +174,21 @@ def main():
                 track_uri = radio.search_track(sp, s_artist, clean_title)
                 if track_uri is None:
                     return False, None
-                queue = radio.radio_queue(sp, track_uri)
-                log.info("Radio: %d ähnliche Tracks in der Queue.", len(queue))
+                # Seeds: aktueller Track + Seed-Historie (zusammen max. 5).
+                seed_uris = [track_uri]
+                for u in seed_history.to_seed_uris(sp, history, radio.search_track):
+                    if u not in seed_uris:
+                        seed_uris.append(u)
+                    if len(seed_uris) >= 5:
+                        break
+                queue = radio.radio_queue(sp, seed_uris)
+                log.info("Radio: %d Seeds, %d aehnliche Tracks in der Queue.",
+                         len(seed_uris), len(queue))
                 # Aehnliche Songs statt des erkannten Songs selbst spielen.
                 if not player.play_radio(sp, device_id, track_uri, queue):
                     log.warning("Spotify-Start fehlgeschlagen (Seed nicht verfuegbar?).")
                     return False, None
+                seed_history.add(history, s_artist, clean_title or s_title)
                 # Pool zum Nachfuellen, wenn die Queue leerzulaufen droht.
                 # Bereits eingeplante und gespielte Tracks merken,
                 # damit sich beim Nachfuellen nichts wiederholt.
@@ -197,6 +226,8 @@ def main():
                     log.info("Shazam: %s - %s",
                              shazam_holder["result"][0],
                              shazam_holder["result"][1])
+                    seed_history.add(history, shazam_holder["result"][0],
+                                     shazam_holder["result"][1])
                     started, ctx = start_spotify(shazam_holder["result"])
 
             # Letzte Instanz: Default-Seed.
